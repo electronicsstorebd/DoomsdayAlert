@@ -2,5 +2,9 @@ name = "doomsday-tracker"
 main = "src/index.js"
 compatibility_date = "2024-01-01"
 
+[[kv_namespaces]]
+binding = "DOOMSDAY_KV"
+id = "FILL_AFTER_CREATE"
+
 [triggers]
-crons = ["*/2 * * * *"]  # every 2 min
+crons = ["*/2 * * * *"]
