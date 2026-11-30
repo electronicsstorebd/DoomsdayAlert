@@ -108,16 +108,6 @@ function fmtTaka(paisa) {
   return paisa > 0 ? `৳${Math.round(paisa / 100)}` : "N/A";
 }
 
-function fmtPrice(s) {
-  const pr = s.priceRange || {};
-  if (pr.minPaisa && pr.maxPaisa) {
-    return pr.minPaisa === pr.maxPaisa
-      ? fmtTaka(pr.minPaisa)
-      : `${fmtTaka(pr.minPaisa)}–${fmtTaka(pr.maxPaisa)}`;
-  }
-  return "N/A";
-}
-
 function findMovie(movies, q) {
   q = q.toLowerCase();
   return movies.find(m =>
@@ -179,25 +169,98 @@ function computeChanges(prev, curr, venuesMap) {
   return changes;
 }
 
-// ── Notifications ─────────────────────────────────────────────────────────────
+// ── Telegram ──────────────────────────────────────────────────────────────────
 
-async function sendNtfy(env, text) {
+async function tgSend(env, chatId, text) {
+  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+  }).catch(() => {});
+}
+
+// cron alert — শুধু owner-কে
+async function sendTelegram(env, text) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
+  await tgSend(env, env.TELEGRAM_CHAT_ID, text);
+}
+
+async function sendNtfy(env, text, { title = "🎬 Doomsday Alert", priority = "urgent", tags = "rotating_light" } = {}) {
   const topic = env.NTFY_TOPIC;
   if (!topic) return;
   await fetch(`https://ntfy.sh/${topic}`, {
     method: "POST",
-    headers: { "Title": "🎬 Doomsday Alert", "Priority": "urgent", "Tags": "rotating_light" },
+    headers: { "Title": title, "Priority": priority, "Tags": tags },
     body: text,
   }).catch(() => {});
 }
 
-async function sendTelegram(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
-  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text, disable_web_page_preview: true }),
-  }).catch(() => {});
+// ── Telegram command handler ──────────────────────────────────────────────────
+
+async function handleTelegramUpdate(env, update) {
+  const msg = update.message || update.edited_message;
+  if (!msg || !msg.text) return;
+
+  const chatId = msg.chat.id;
+  const text = msg.text.trim().toLowerCase().replace(/^\//, "");
+
+  // optional: শুধু owner allow করো
+  if (env.TELEGRAM_CHAT_ID && String(chatId) !== String(env.TELEGRAM_CHAT_ID)) {
+    await tgSend(env, chatId, "⛔ Unauthorized.");
+    return;
+  }
+
+  if (text === "status" || text === "স্ট্যাটাস") {
+    const last = await env.DOOMSDAY_KV.get("last_result");
+    if (!last) return tgSend(env, chatId, "এখনো কোনো check হয়নি।");
+    const r = JSON.parse(last);
+    return tgSend(env, chatId,
+      `📊 Last check: ${r.checkedAt}\n` +
+      `Listed: ${r.listed ? "✅" : "❌"}\n` +
+      `Shows: ${r.totalShows} (Selling: ${r.sellingShows})\n` +
+      `Changes detected: ${r.changes}\n` +
+      (r.branchErrors?.length ? `Errors: ${r.branchErrors.join(", ")}` : "No errors")
+    );
+  }
+
+  if (text === "check" || text === "চেক") {
+    await tgSend(env, chatId, "⏳ Manual check শুরু হচ্ছে...");
+    try {
+      const result = await runCheck(env);
+      return tgSend(env, chatId,
+        result.changes.length
+          ? `✅ Done! ${result.changes.length} change(s):\n${result.changes.join("\n")}`
+          : "✅ Done. কোনো পরিবর্তন নেই।"
+      );
+    } catch (e) {
+      return tgSend(env, chatId, `❌ Check failed: ${e.message}`);
+    }
+  }
+
+  if (text === "shows" || text === "শোজ") {
+    const snap = await env.DOOMSDAY_KV.get("snapshot");
+    if (!snap) return tgSend(env, chatId, "কোনো snapshot নেই।");
+    const s = JSON.parse(snap);
+    if (!s.listed) return tgSend(env, chatId, "Movie এখনো listed না।");
+    const showList = Object.values(s.shows);
+    if (!showList.length) return tgSend(env, chatId, "কোনো show নেই।");
+    const lines = showList
+      .sort((a, b) => `${a.date}${a.time}` < `${b.date}${b.time}` ? -1 : 1)
+      .map(sh => `• ${sh.date} ${fmt12h(sh.time)} | ${sh.format} | ${sh.status} | ${sh.availableSeats ?? "?"}/${sh.totalSeats ?? "?"} seats`);
+    return tgSend(env, chatId, `🎬 Doomsday shows (${showList.length}):\n${lines.join("\n")}`);
+  }
+
+  if (text === "help" || text === "হেল্প") {
+    return tgSend(env, chatId,
+      "📋 Commands:\n" +
+      "/status — last check info\n" +
+      "/check — force run now\n" +
+      "/shows — সব show list\n" +
+      "/help — এই message"
+    );
+  }
+
+  await tgSend(env, chatId, `❓ বুঝিনি। /help লিখলে commands দেখাবে।`);
 }
 
 // ── Core ──────────────────────────────────────────────────────────────────────
@@ -236,7 +299,6 @@ async function runCheck(env) {
     }
   }));
 
-  // load prev state from KV
   let prev = null;
   try { prev = JSON.parse(await env.DOOMSDAY_KV.get("snapshot") || "null"); } catch {}
 
@@ -255,8 +317,16 @@ async function runCheck(env) {
   }));
 
   if (changes.length > 0) {
+    const hasTickets = changes.some(c => c.includes("TICKETS LIVE"));
     const alert = `🚨 Doomsday Alert!\n${changes.join("\n")}\n\n🎟️ ${BOOKING_URL}`;
-    await Promise.all([sendNtfy(env, alert), sendTelegram(env, alert)]);
+    await Promise.all([
+      sendNtfy(env, alert, {
+        title: hasTickets ? "🎟️ TICKETS LIVE!" : "🎬 Doomsday Update",
+        priority: hasTickets ? "urgent" : "default",
+        tags: hasTickets ? "rotating_light,ticket" : "movie_camera",
+      }),
+      sendTelegram(env, alert),
+    ]);
   }
 
   return { changes, curr, branchResults, movie };
@@ -265,14 +335,21 @@ async function runCheck(env) {
 // ── Entry ─────────────────────────────────────────────────────────────────────
 
 export default {
-  // cron trigger
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runCheck(env).catch(e => console.error("[cron]", e)));
   },
 
-  // HTTP: GET / → status, GET /check → force run, GET /state → raw snapshot
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    // Telegram webhook endpoint
+    if (url.pathname === "/telegram-webhook" && request.method === "POST") {
+      try {
+        const update = await request.json();
+        ctx.waitUntil(handleTelegramUpdate(env, update));
+      } catch {}
+      return new Response("ok", { status: 200 });
+    }
 
     if (url.pathname === "/check") {
       const result = await runCheck(env);
