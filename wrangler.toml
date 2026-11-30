@@ -1,10 +1,6 @@
-name = "doomsday-tracker"
+name = "doomsdayalert"
 main = "src/index.js"
 compatibility_date = "2024-01-01"
-
-[[kv_namespaces]]
-binding = "DOOMSDAY_KV"
-id = "2ca60eaed6af46ab9ff1920650f65db8"
 
 [triggers]
 crons = ["*/2 * * * *"]
